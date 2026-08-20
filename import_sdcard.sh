@@ -56,7 +56,9 @@ spinner() {
 RESULTS_DIR=$(mktemp -d -t sdimport.XXXXXX)
 RESULTS_FILE="$RESULTS_DIR/counters"
 NEW_FOLDER_COUNTS="$RESULTS_DIR/new-folder-counts"
+EXISTING_FOLDER_COUNTS="$RESULTS_DIR/existing-folder-counts"
 mkdir -p "$NEW_FOLDER_COUNTS"
+mkdir -p "$EXISTING_FOLDER_COUNTS"
 cleanup() { rm -rf "$RESULTS_DIR"; tput cnorm 2>/dev/null || true; }
 trap cleanup EXIT
 
@@ -75,6 +77,9 @@ do_import() {
       mkdir -p "$TARGET"
       TARGET_WAS_CREATED=1
       : > "$COUNT_FILE"
+    elif [ ! -f "$COUNT_FILE" ]; then
+      COUNT_FILE="$EXISTING_FOLDER_COUNTS/$CREATION_DATE"
+      [ -f "$COUNT_FILE" ] || : > "$COUNT_FILE"
     fi
 
     BASENAME=$(basename "$FILE")
@@ -128,6 +133,14 @@ if [ -n "$(find "$NEW_FOLDER_COUNTS" -type f -maxdepth 1 -size +0c)" ]; then
   echo
   echo "   New folders:"
   for COUNT_FILE in "$NEW_FOLDER_COUNTS"/*; do
+    [ -s "$COUNT_FILE" ] || continue
+    printf '   • %s — %s files\n' "$(basename "$COUNT_FILE")" "$(cat "$COUNT_FILE")"
+  done
+fi
+if [ -n "$(find "$EXISTING_FOLDER_COUNTS" -type f -maxdepth 1 -size +0c)" ]; then
+  echo
+  echo "   Existing folders updated:"
+  for COUNT_FILE in "$EXISTING_FOLDER_COUNTS"/*; do
     [ -s "$COUNT_FILE" ] || continue
     printf '   • %s — %s files\n' "$(basename "$COUNT_FILE")" "$(cat "$COUNT_FILE")"
   done
