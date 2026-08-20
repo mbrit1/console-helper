@@ -37,6 +37,10 @@ get_date_for_file() {
   fi
 }
 
+sanitize_for_display() {
+  LC_ALL=C printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'
+}
+
 # --- spinner (foreground) ---
 spinner() {
   local pid=$1
@@ -57,17 +61,19 @@ RESULTS_DIR=$(mktemp -d -t sdimport.XXXXXX)
 RESULTS_FILE="$RESULTS_DIR/counters"
 NEW_FOLDER_COUNTS="$RESULTS_DIR/new-folder-counts"
 EXISTING_FOLDER_COUNTS="$RESULTS_DIR/existing-folder-counts"
+ERROR_DETAILS_DIR="$RESULTS_DIR/error-details"
 mkdir -p "$NEW_FOLDER_COUNTS"
 mkdir -p "$EXISTING_FOLDER_COUNTS"
+mkdir -p "$ERROR_DETAILS_DIR"
 cleanup() { rm -rf "$RESULTS_DIR"; tput cnorm 2>/dev/null || true; }
 trap cleanup EXIT
 
 # --- the actual import work (background) ---
 do_import() {
-  local copied=0 skipped=0 errors=0
+  local copied=0 skipped=0 errors=0 error_index=0
 
   while IFS= read -r -d '' FILE; do
-    local CREATION_DATE TARGET BASENAME DESTFILE TARGET_WAS_CREATED COUNT_FILE COUNT
+    local CREATION_DATE TARGET BASENAME DESTFILE TARGET_WAS_CREATED COUNT_FILE COUNT COPY_ERROR_FILE ERROR_SOURCE_FILE ERROR_REASON_FILE
     CREATION_DATE=$(get_date_for_file "$FILE")
     TARGET="$DEST/$CREATION_DATE"
     TARGET_WAS_CREATED=0
@@ -90,14 +96,22 @@ do_import() {
       continue
     fi
 
-    if cp -p "$FILE" "$DESTFILE"; then
+    COPY_ERROR_FILE="$RESULTS_DIR/copy-error"
+    if cp -p "$FILE" "$DESTFILE" 2>"$COPY_ERROR_FILE"; then
       copied=$((copied + 1))
+      rm -f "$COPY_ERROR_FILE"
       if [ -f "$COUNT_FILE" ]; then
         COUNT=$(cat "$COUNT_FILE")
         printf '%d\n' "$((COUNT + 1))" > "$COUNT_FILE"
       fi
     else
       errors=$((errors + 1))
+      error_index=$((error_index + 1))
+      ERROR_SOURCE_FILE="$ERROR_DETAILS_DIR/$error_index.source"
+      ERROR_REASON_FILE="$ERROR_DETAILS_DIR/$error_index.reason"
+      printf '%s\n' "$FILE" > "$ERROR_SOURCE_FILE"
+      mv "$COPY_ERROR_FILE" "$ERROR_REASON_FILE"
+      rm -f "$DESTFILE"
       if [ "$TARGET_WAS_CREATED" -eq 1 ] && [ -z "$(ls -A "$TARGET")" ]; then
         rmdir "$TARGET"
         rm -f "$COUNT_FILE"
@@ -143,6 +157,20 @@ if [ -n "$(find "$EXISTING_FOLDER_COUNTS" -type f -maxdepth 1 -size +0c)" ]; the
   for COUNT_FILE in "$EXISTING_FOLDER_COUNTS"/*; do
     [ -s "$COUNT_FILE" ] || continue
     printf '   • %s — %s files\n' "$(basename "$COUNT_FILE")" "$(cat "$COUNT_FILE")"
+  done
+fi
+if [ "${ERRORS:-0}" -gt 0 ]; then
+  echo
+  echo "   Error details:"
+  for ERROR_SOURCE_FILE in "$ERROR_DETAILS_DIR"/*.source; do
+    [ -f "$ERROR_SOURCE_FILE" ] || continue
+    ERROR_REASON_FILE="${ERROR_SOURCE_FILE%.source}.reason"
+    printf '   • %s\n' "$(sanitize_for_display "$(cat "$ERROR_SOURCE_FILE")")"
+    if [ -s "$ERROR_REASON_FILE" ]; then
+      sed 's/^/     /' "$ERROR_REASON_FILE"
+    else
+      echo "     Copy failed without an error message."
+    fi
   done
 fi
 echo "   Destination: $DEST"
