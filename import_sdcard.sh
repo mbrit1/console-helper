@@ -114,6 +114,23 @@ progress_bar() {
   tput cnorm 2>/dev/null || true
 }
 
+print_plain_progress() {
+  local total=$1
+  local processed copied skipped errors
+
+  [ -f "$PROGRESS_FILE" ] || return
+  exec 3< "$PROGRESS_FILE"
+  IFS= read -r processed <&3 || processed=0
+  IFS= read -r copied <&3 || copied=0
+  IFS= read -r skipped <&3 || skipped=0
+  IFS= read -r errors <&3 || errors=0
+  exec 3<&-
+
+  printf "Progress: %d / %d files • %d copied, %d skipped, %d %s\n" \
+    "$processed" "$total" "$copied" "$skipped" "$errors" \
+    "$([ "$errors" -eq 1 ] && echo error || echo errors)"
+}
+
 build_media_manifest() {
   find "$SRC" -type f \( \
       -iname "*.jpg"  -o -iname "*.jpeg" -o -iname "*.png"  -o -iname "*.heic" -o -iname "*.heif" -o \
@@ -205,7 +222,11 @@ do_import() {
 # Build the import manifest in the background, then use it for both total and import work.
 build_media_manifest &
 SCAN_PID=$!
-spinner "$SCAN_PID" "Scanning media files..."
+if [ -t 1 ]; then
+  spinner "$SCAN_PID" "Scanning media files..."
+else
+  echo "Scanning media files..."
+fi
 if ! wait "$SCAN_PID"; then
   echo "Media scan failed. Import aborted." >&2
   exit 1
@@ -215,10 +236,18 @@ TOTAL_FILES=$(count_manifest_files)
 if [ "$TOTAL_FILES" -gt 0 ]; then
   do_import &
   IMPORT_PID=$!
-  progress_bar "$IMPORT_PID" "$TOTAL_FILES"
-  wait "$IMPORT_PID"
+  if [ -t 1 ]; then
+    progress_bar "$IMPORT_PID" "$TOTAL_FILES"
+    wait "$IMPORT_PID"
+  else
+    wait "$IMPORT_PID"
+    print_plain_progress "$TOTAL_FILES"
+  fi
 else
   do_import
+  if [ ! -t 1 ]; then
+    print_plain_progress "$TOTAL_FILES"
+  fi
 fi
 
 # Read counters from the background job
