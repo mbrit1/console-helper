@@ -260,3 +260,7 @@ if [ "${ERRORS:-0}" -gt 0 ]; then
   done
 fi
 echo "   Destination: $DEST"
+
+if [ "${ERRORS:-0}" -gt 0 ]; then
+  exit 1
+fi
