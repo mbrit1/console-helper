@@ -3,13 +3,14 @@
 # ---- config ----
 SDCARDS=("SDCARD1" "SDCARD2")     # <-- put your two SD card names here
 DEST="$HOME/{PATH_TO_DESTINATION_FOLDER}"  # <-- shared destination for both cards
+VOLUME_ROOT="${VOLUMES_ROOT:-/Volumes}"
 # ----------------
 
 # Pick the mounted SD card
 SRC=""
 for CARD in "${SDCARDS[@]}"; do
-  if [ -d "/Volumes/$CARD" ]; then
-    SRC="/Volumes/$CARD"
+  if [ -d "$VOLUME_ROOT/$CARD" ]; then
+    SRC="$VOLUME_ROOT/$CARD"
     echo "Found SD card: $CARD ($SRC)"
     break
   fi
@@ -51,9 +52,12 @@ spinner() {
   tput cnorm 2>/dev/null || true   # restore cursor
 }
 
-# Temp file to pass counters back from background process
-RESULTS_FILE=$(mktemp -t sdimport.XXXXXX)
-cleanup() { rm -f "$RESULTS_FILE"; tput cnorm 2>/dev/null || true; }
+# Temp directory to pass counters and per-folder results back from the background process
+RESULTS_DIR=$(mktemp -d -t sdimport.XXXXXX)
+RESULTS_FILE="$RESULTS_DIR/counters"
+NEW_FOLDER_COUNTS="$RESULTS_DIR/new-folder-counts"
+mkdir -p "$NEW_FOLDER_COUNTS"
+cleanup() { rm -rf "$RESULTS_DIR"; tput cnorm 2>/dev/null || true; }
 trap cleanup EXIT
 
 # --- the actual import work (background) ---
@@ -61,10 +65,17 @@ do_import() {
   local copied=0 skipped=0 errors=0
 
   while IFS= read -r -d '' FILE; do
-    local CREATION_DATE TARGET BASENAME DESTFILE
+    local CREATION_DATE TARGET BASENAME DESTFILE TARGET_WAS_CREATED COUNT_FILE COUNT
     CREATION_DATE=$(get_date_for_file "$FILE")
     TARGET="$DEST/$CREATION_DATE"
-    mkdir -p "$TARGET"
+    TARGET_WAS_CREATED=0
+    COUNT_FILE="$NEW_FOLDER_COUNTS/$CREATION_DATE"
+
+    if [ ! -d "$TARGET" ]; then
+      mkdir -p "$TARGET"
+      TARGET_WAS_CREATED=1
+      : > "$COUNT_FILE"
+    fi
 
     BASENAME=$(basename "$FILE")
     DESTFILE="$TARGET/$BASENAME"
@@ -76,8 +87,16 @@ do_import() {
 
     if cp -p "$FILE" "$DESTFILE"; then
       copied=$((copied + 1))
+      if [ -f "$COUNT_FILE" ]; then
+        COUNT=$(cat "$COUNT_FILE")
+        printf '%d\n' "$((COUNT + 1))" > "$COUNT_FILE"
+      fi
     else
       errors=$((errors + 1))
+      if [ "$TARGET_WAS_CREATED" -eq 1 ] && [ -z "$(ls -A "$TARGET")" ]; then
+        rmdir "$TARGET"
+        rm -f "$COUNT_FILE"
+      fi
     fi
   done < <(
     # Add/remove extensions as needed
@@ -105,4 +124,12 @@ echo "✅ Import complete!"
 echo "   Copied : ${COPIED:-0}"
 echo "   Skipped: ${SKIPPED:-0} (already existed)"
 echo "   Errors : ${ERRORS:-0}"
+if [ -n "$(find "$NEW_FOLDER_COUNTS" -type f -maxdepth 1 -size +0c)" ]; then
+  echo
+  echo "   New folders:"
+  for COUNT_FILE in "$NEW_FOLDER_COUNTS"/*; do
+    [ -s "$COUNT_FILE" ] || continue
+    printf '   • %s — %s files\n' "$(basename "$COUNT_FILE")" "$(cat "$COUNT_FILE")"
+  done
+fi
 echo "   Destination: $DEST"
