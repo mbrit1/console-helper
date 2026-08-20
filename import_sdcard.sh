@@ -41,24 +41,100 @@ sanitize_for_display() {
   LC_ALL=C printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'
 }
 
-# --- spinner (foreground) ---
+# --- foreground status display ---
 spinner() {
   local pid=$1
+  local label=$2
   local spin='|/-\'
   local i=0
   tput civis 2>/dev/null || true   # hide cursor
-  while kill -0 "$pid" 2>/dev/null; do
+  while true; do
     i=$(( (i+1) % 4 ))
-    printf "\r[%c] Importing..." "${spin:$i:1}"
+    printf "\r[%c] %s" "${spin:$i:1}" "$label"
+    kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
   done
   printf "\r\033[K"                # clear line
   tput cnorm 2>/dev/null || true   # restore cursor
 }
 
+write_progress() {
+  local processed=$1 copied=$2 skipped=$3 errors=$4 filename=$5
+  local progress_tmp="$PROGRESS_FILE.tmp"
+
+  printf '%s\n%s\n%s\n%s\n%s\n' \
+    "$processed" "$copied" "$skipped" "$errors" "$filename" > "$progress_tmp"
+  mv "$progress_tmp" "$PROGRESS_FILE"
+}
+
+render_progress() {
+  local total=$1
+  local processed copied skipped errors filename columns max_filename percent filled empty bar i
+
+  [ -f "$PROGRESS_FILE" ] || return
+  exec 3< "$PROGRESS_FILE"
+  IFS= read -r processed <&3 || processed=0
+  IFS= read -r copied <&3 || copied=0
+  IFS= read -r skipped <&3 || skipped=0
+  IFS= read -r errors <&3 || errors=0
+  IFS= read -r filename <&3 || filename=""
+  exec 3<&-
+  filename=$(sanitize_for_display "$filename")
+
+  percent=$((processed * 100 / total))
+  filled=$((processed * 20 / total))
+  empty=$((20 - filled))
+  bar=""
+  for ((i = 0; i < filled; i++)); do bar="${bar}█"; done
+  for ((i = 0; i < empty; i++)); do bar="${bar}░"; done
+
+  columns=$(tput cols 2>/dev/null || echo 80)
+  max_filename=$((columns - 68))
+  [ "$max_filename" -lt 12 ] && max_filename=12
+  if [ "${#filename}" -gt "$max_filename" ]; then
+    filename="${filename:0:$((max_filename - 3))}..."
+  fi
+
+  printf "\r[%s] %3d%%  %d / %d files  •  %d copied, %d skipped, %d %s  •  %s" \
+    "$bar" "$percent" "$processed" "$total" "$copied" "$skipped" "$errors" \
+    "$([ "$errors" -eq 1 ] && echo error || echo errors)" "$filename"
+}
+
+progress_bar() {
+  local pid=$1 total=$2
+
+  tput civis 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null; do
+    render_progress "$total"
+    sleep 0.1
+  done
+  render_progress "$total"
+  sleep 0.1
+  printf "\r\033[K"
+  tput cnorm 2>/dev/null || true
+}
+
+build_media_manifest() {
+  find "$SRC" -type f \( \
+      -iname "*.jpg"  -o -iname "*.jpeg" -o -iname "*.png"  -o -iname "*.heic" -o -iname "*.heif" -o \
+      -iname "*.tif"  -o -iname "*.tiff" -o -iname "*.dng"  -o -iname "*.cr2"  -o -iname "*.nef"  -o -iname "*.arw" -o -iname "*.raf" -o -iname "*.rw2" -o \
+      -iname "*.mov"  -o -iname "*.mp4"  -o -iname "*.m4v"  -o -iname "*.avi"  -o -iname "*.mts"  -o -iname "*.3gp" \
+    \) -print0 > "$MANIFEST_FILE"
+}
+
+count_manifest_files() {
+  local count=0 file
+  while IFS= read -r -d '' file; do
+    count=$((count + 1))
+  done < "$MANIFEST_FILE"
+  printf '%d\n' "$count"
+}
+
 # Temp directory to pass counters and per-folder results back from the background process
 RESULTS_DIR=$(mktemp -d -t sdimport.XXXXXX)
 RESULTS_FILE="$RESULTS_DIR/counters"
+MANIFEST_FILE="$RESULTS_DIR/media-files"
+PROGRESS_FILE="$RESULTS_DIR/progress"
 NEW_FOLDER_COUNTS="$RESULTS_DIR/new-folder-counts"
 EXISTING_FOLDER_COUNTS="$RESULTS_DIR/existing-folder-counts"
 ERROR_DETAILS_DIR="$RESULTS_DIR/error-details"
@@ -70,7 +146,9 @@ trap cleanup EXIT
 
 # --- the actual import work (background) ---
 do_import() {
-  local copied=0 skipped=0 errors=0 error_index=0
+  local copied=0 skipped=0 errors=0 processed=0 error_index=0
+
+  write_progress "$processed" "$copied" "$skipped" "$errors" ""
 
   while IFS= read -r -d '' FILE; do
     local CREATION_DATE TARGET BASENAME DESTFILE TARGET_WAS_CREATED COUNT_FILE COUNT COPY_ERROR_FILE ERROR_SOURCE_FILE ERROR_REASON_FILE
@@ -93,47 +171,55 @@ do_import() {
 
     if [ -e "$DESTFILE" ]; then
       skipped=$((skipped + 1))
-      continue
+    else
+      COPY_ERROR_FILE="$RESULTS_DIR/copy-error"
+      if cp -p "$FILE" "$DESTFILE" 2>"$COPY_ERROR_FILE"; then
+        copied=$((copied + 1))
+        rm -f "$COPY_ERROR_FILE"
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+          printf '%d\n' "$((COUNT + 1))" > "$COUNT_FILE"
+        fi
+      else
+        errors=$((errors + 1))
+        error_index=$((error_index + 1))
+        ERROR_SOURCE_FILE="$ERROR_DETAILS_DIR/$error_index.source"
+        ERROR_REASON_FILE="$ERROR_DETAILS_DIR/$error_index.reason"
+        printf '%s\n' "$FILE" > "$ERROR_SOURCE_FILE"
+        mv "$COPY_ERROR_FILE" "$ERROR_REASON_FILE"
+        rm -f "$DESTFILE"
+        if [ "$TARGET_WAS_CREATED" -eq 1 ] && [ -z "$(ls -A "$TARGET")" ]; then
+          rmdir "$TARGET"
+          rm -f "$COUNT_FILE"
+        fi
+      fi
     fi
 
-    COPY_ERROR_FILE="$RESULTS_DIR/copy-error"
-    if cp -p "$FILE" "$DESTFILE" 2>"$COPY_ERROR_FILE"; then
-      copied=$((copied + 1))
-      rm -f "$COPY_ERROR_FILE"
-      if [ -f "$COUNT_FILE" ]; then
-        COUNT=$(cat "$COUNT_FILE")
-        printf '%d\n' "$((COUNT + 1))" > "$COUNT_FILE"
-      fi
-    else
-      errors=$((errors + 1))
-      error_index=$((error_index + 1))
-      ERROR_SOURCE_FILE="$ERROR_DETAILS_DIR/$error_index.source"
-      ERROR_REASON_FILE="$ERROR_DETAILS_DIR/$error_index.reason"
-      printf '%s\n' "$FILE" > "$ERROR_SOURCE_FILE"
-      mv "$COPY_ERROR_FILE" "$ERROR_REASON_FILE"
-      rm -f "$DESTFILE"
-      if [ "$TARGET_WAS_CREATED" -eq 1 ] && [ -z "$(ls -A "$TARGET")" ]; then
-        rmdir "$TARGET"
-        rm -f "$COUNT_FILE"
-      fi
-    fi
-  done < <(
-    # Add/remove extensions as needed
-    find "$SRC" -type f \( \
-        -iname "*.jpg"  -o -iname "*.jpeg" -o -iname "*.png"  -o -iname "*.heic" -o -iname "*.heif" -o \
-        -iname "*.tif"  -o -iname "*.tiff" -o -iname "*.dng"  -o -iname "*.cr2"  -o -iname "*.nef"  -o -iname "*.arw" -o -iname "*.raf" -o -iname "*.rw2" -o \
-        -iname "*.mov"  -o -iname "*.mp4"  -o -iname "*.m4v"  -o -iname "*.avi"  -o -iname "*.mts"  -o -iname "*.3gp" \
-      \) -print0
-  )
+    processed=$((processed + 1))
+    write_progress "$processed" "$copied" "$skipped" "$errors" "$(basename "$FILE")"
+  done < "$MANIFEST_FILE"
 
   printf "COPIED=%d\nSKIPPED=%d\nERRORS=%d\n" "$copied" "$skipped" "$errors" > "$RESULTS_FILE"
 }
 
-# Run: import in background, spinner in foreground
-do_import &
-IMPORT_PID=$!
-spinner "$IMPORT_PID"
-wait "$IMPORT_PID"
+# Build the import manifest in the background, then use it for both total and import work.
+build_media_manifest &
+SCAN_PID=$!
+spinner "$SCAN_PID" "Scanning media files..."
+if ! wait "$SCAN_PID"; then
+  echo "Media scan failed. Import aborted." >&2
+  exit 1
+fi
+
+TOTAL_FILES=$(count_manifest_files)
+if [ "$TOTAL_FILES" -gt 0 ]; then
+  do_import &
+  IMPORT_PID=$!
+  progress_bar "$IMPORT_PID" "$TOTAL_FILES"
+  wait "$IMPORT_PID"
+else
+  do_import
+fi
 
 # Read counters from the background job
 # shellcheck disable=SC1090

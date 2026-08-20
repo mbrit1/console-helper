@@ -31,18 +31,28 @@ assert_not_contains() {
 test_reports_new_folder_with_copied_files() {
   local volumes_root="$TEST_ROOT/volumes"
   local home_root="$TEST_ROOT/home"
+  local fake_bin="$TEST_ROOT/bin"
   local target_date
   local output
 
-  mkdir -p "$volumes_root/SDCARD1"
+  mkdir -p "$volumes_root/SDCARD1" "$fake_bin"
   printf 'photo' > "$volumes_root/SDCARD1/first.jpg"
+  printf '%s\n' \
+    '#!/bin/bash' \
+    'sleep 0.2' \
+    'exec /bin/cp "$@"' > "$fake_bin/cp"
+  chmod +x "$fake_bin/cp"
   target_date=$(date +%Y%m%d)
 
-  output=$(HOME="$home_root" VOLUMES_ROOT="$volumes_root" bash "$SCRIPT" 2>&1) || fail "import failed: $output"
+  output=$(HOME="$home_root" VOLUMES_ROOT="$volumes_root" PATH="$fake_bin:$PATH" bash "$SCRIPT" 2>&1) || fail "import failed: $output"
 
   assert_contains "$output" "Copied : 1"
   assert_contains "$output" "New folders:"
   assert_contains "$output" "$target_date — 1 files"
+  assert_contains "$output" "Scanning media files..."
+  assert_contains "$output" "100%  1 / 1 files"
+  assert_contains "$output" "1 copied, 0 skipped, 0 errors"
+  assert_contains "$output" "first.jpg"
   [[ -f "$home_root/{PATH_TO_DESTINATION_FOLDER}/$target_date/first.jpg" ]] || fail "expected copied image"
 }
 
@@ -65,6 +75,8 @@ test_reports_existing_folder_updates_without_counting_duplicates() {
   assert_contains "$output" "Skipped: 1 (already existed)"
   assert_contains "$output" "Existing folders updated:"
   assert_contains "$output" "$target_date — 1 files"
+  assert_contains "$output" "100%  2 / 2 files"
+  assert_contains "$output" "1 copied, 1 skipped, 0 errors"
   assert_not_contains "$output" "New folders:"
 }
 
@@ -95,6 +107,8 @@ test_reports_copy_error_details_and_removes_empty_new_folder() {
   assert_contains "$output" "Error details:"
   assert_contains "$output" "$source_file"
   assert_contains "$output" "forced copy failure"
+  assert_contains "$output" "100%  1 / 1 files"
+  assert_contains "$output" "0 copied, 0 skipped, 1 error"
   [[ ! -d "$destination/$target_date" ]] || fail "expected empty failed-import folder to be removed"
 }
 
@@ -144,6 +158,48 @@ test_escapes_control_characters_in_error_paths() {
   assert_not_contains "$output" $'\033[2J'
 }
 
+test_fails_when_media_scan_fails() {
+  local volumes_root="$TEST_ROOT/scan-error/volumes"
+  local home_root="$TEST_ROOT/scan-error/home"
+  local fake_bin="$TEST_ROOT/scan-error/bin"
+  local output
+  local status
+
+  mkdir -p "$volumes_root/SDCARD1" "$fake_bin"
+  printf '%s\n' \
+    '#!/bin/bash' \
+    'echo "forced scanner failure" >&2' \
+    'exit 23' > "$fake_bin/find"
+  chmod +x "$fake_bin/find"
+
+  if output=$(HOME="$home_root" VOLUMES_ROOT="$volumes_root" PATH="$fake_bin:$PATH" bash "$SCRIPT" 2>&1); then status=0; else status=$?; fi
+
+  [[ "$status" -ne 0 ]] || fail "expected failed media scan to return a failure status"
+  assert_contains "$output" "forced scanner failure"
+  assert_not_contains "$output" "Import complete!"
+}
+
+test_escapes_control_characters_in_progress_filename() {
+  local volumes_root="$TEST_ROOT/progress-control/volumes"
+  local home_root="$TEST_ROOT/progress-control/home"
+  local fake_bin="$TEST_ROOT/progress-control/bin"
+  local filename=$'unsafe\033[2J.jpg'
+  local output
+
+  mkdir -p "$volumes_root/SDCARD1" "$fake_bin"
+  printf 'photo' > "$volumes_root/SDCARD1/$filename"
+  printf '%s\n' \
+    '#!/bin/bash' \
+    'sleep 0.2' \
+    'exec /bin/cp "$@"' > "$fake_bin/cp"
+  chmod +x "$fake_bin/cp"
+
+  output=$(HOME="$home_root" VOLUMES_ROOT="$volumes_root" PATH="$fake_bin:$PATH" /usr/bin/script -q /dev/null bash "$SCRIPT" 2>&1) || fail "import failed: $output"
+
+  assert_contains "$output" "unsafe?"
+  assert_not_contains "$output" $'unsafe\033[2J.jpg'
+}
+
 test_omits_conditional_sections_when_no_folder_is_updated() {
   local volumes_root="$TEST_ROOT/skipped/volumes"
   local home_root="$TEST_ROOT/skipped/home"
@@ -163,6 +219,8 @@ test_omits_conditional_sections_when_no_folder_is_updated() {
   assert_not_contains "$output" "New folders:"
   assert_not_contains "$output" "Existing folders updated:"
   assert_not_contains "$output" "Error details:"
+  assert_contains "$output" "Scanning media files..."
+  assert_not_contains "$output" "0 / 0 files"
 }
 
 test_reports_new_folder_with_copied_files
@@ -170,5 +228,7 @@ test_reports_existing_folder_updates_without_counting_duplicates
 test_reports_copy_error_details_and_removes_empty_new_folder
 test_removes_partial_file_after_copy_failure
 test_escapes_control_characters_in_error_paths
+test_fails_when_media_scan_fails
+test_escapes_control_characters_in_progress_filename
 test_omits_conditional_sections_when_no_folder_is_updated
 echo "PASS: import_sdcard.sh"
